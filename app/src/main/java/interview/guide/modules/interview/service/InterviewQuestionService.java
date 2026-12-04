@@ -1,6 +1,7 @@
 package interview.guide.modules.interview.service;
 
 import interview.guide.common.ai.AdminRuntimeAiInvoker;
+import interview.guide.common.exception.BusinessException;
 import interview.guide.common.exception.ErrorCode;
 import interview.guide.modules.interview.model.InterviewQuestionDTO;
 import interview.guide.modules.interview.model.InterviewQuestionDTO.QuestionType;
@@ -105,6 +106,14 @@ public class InterviewQuestionService {
             List<InterviewQuestionDTO> normalizedQuestions = normalizeQuestionCount(questions, questionCount);
             log.info("Generated {} interview questions", normalizedQuestions.size());
             return normalizedQuestions;
+        } catch (BusinessException exception) {
+            if (ErrorCode.AI_API_KEY_INVALID.getCode().equals(exception.getCode())) {
+                // An invalid key is an operator error, not a transient failure: surface it instead
+                // of silently serving hardcoded default questions.
+                throw exception;
+            }
+            log.error("Failed to generate interview questions", exception);
+            return normalizeQuestionCount(generateDefaultQuestions(questionCount), questionCount);
         } catch (Exception exception) {
             log.error("Failed to generate interview questions", exception);
             return normalizeQuestionCount(generateDefaultQuestions(questionCount), questionCount);

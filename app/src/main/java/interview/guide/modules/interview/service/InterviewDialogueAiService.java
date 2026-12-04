@@ -23,6 +23,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ThreadLocalRandom;
@@ -34,6 +35,8 @@ import java.util.function.Consumer;
 @Slf4j
 @Service
 public class InterviewDialogueAiService {
+
+    private static final int MAX_RESUME_SUMMARY_CHARS = 2000;
 
     private static final Map<String, String> PERSONA_STYLE_HINTS = Map.of(
         "dongmingzhu", "董明珠风格：目标导向、节奏直接、关注执行与结果，追问时强调落地和抗压。",
@@ -51,6 +54,7 @@ public class InterviewDialogueAiService {
     private final String turnUserPrompt;
     private final String postReviewSystemPrompt;
     private final String postReviewUserPrompt;
+    private final Duration readTimeout;
     private final double followUpTemperature;
     private final double turnTemperature;
     private final double postReviewTemperature;
@@ -75,6 +79,7 @@ public class InterviewDialogueAiService {
         this.httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofMillis(Math.max(connectTimeoutMs, 1000)))
             .build();
+        this.readTimeout = Duration.ofMillis(Math.max(readTimeoutMs, 1000));
         this.followUpSystemPrompt = followUpSystemPromptResource.getContentAsString(StandardCharsets.UTF_8);
         this.followUpUserPrompt = followUpUserPromptResource.getContentAsString(StandardCharsets.UTF_8);
         this.turnSystemPrompt = turnSystemPromptResource.getContentAsString(StandardCharsets.UTF_8);
@@ -126,11 +131,11 @@ public class InterviewDialogueAiService {
             }
 
             String selected = safe(decision.selectedFollowUp());
-            boolean matched = followUpCandidates.stream().filter(Objects::nonNull).anyMatch(selected::equals);
-            if (!matched) {
+            String canonical = matchFollowUpCandidate(selected, followUpCandidates);
+            if (canonical == null) {
                 return FollowUpDecision.skip("Selected follow-up is not in candidate list");
             }
-            return decision;
+            return new FollowUpDecision(true, canonical, safe(decision.reason()));
         } catch (Exception exception) {
             log.warn("Follow-up decision failed, fallback to skipping follow-up: {}", exception.getMessage());
             return FollowUpDecision.skip("Fallback");
@@ -221,9 +226,7 @@ public class InterviewDialogueAiService {
         HttpRequest request = buildRequest(settings, payload);
         try {
             HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-            if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                throw new BusinessException(ErrorCode.AI_SERVICE_ERROR, simplifyError(response.body()));
-            }
+            requireSuccessfulStatus(response.statusCode(), response.body());
 
             String content = extractMessageContent(response.body());
             return objectMapper.readValue(stripMarkdownFence(content), responseType);
@@ -248,9 +251,7 @@ public class InterviewDialogueAiService {
         HttpRequest request = buildRequest(settings, payload);
         try {
             HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-            if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                throw new BusinessException(ErrorCode.AI_SERVICE_ERROR, simplifyError(response.body()));
-            }
+            requireSuccessfulStatus(response.statusCode(), response.body());
             return stripMarkdownFence(extractMessageContent(response.body()));
         } catch (BusinessException exception) {
             throw exception;
@@ -280,7 +281,7 @@ public class InterviewDialogueAiService {
         HttpResponse<InputStream> response = httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
         if (response.statusCode() < 200 || response.statusCode() >= 300) {
             String body = new String(response.body().readAllBytes(), StandardCharsets.UTF_8);
-            throw new BusinessException(ErrorCode.AI_SERVICE_ERROR, simplifyError(body));
+            requireSuccessfulStatus(response.statusCode(), body);
         }
 
         StringBuilder content = new StringBuilder();
@@ -318,6 +319,7 @@ public class InterviewDialogueAiService {
                 buildRequest(settings, fallbackPayload),
                 HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)
             );
+            requireSuccessfulStatus(fallbackResponse.statusCode(), fallbackResponse.body());
             String message = extractMessageContent(fallbackResponse.body());
             String normalized = stripMarkdownFence(message);
             chunkConsumer.accept(normalized);
@@ -331,7 +333,7 @@ public class InterviewDialogueAiService {
         try {
             return HttpRequest.newBuilder()
                 .uri(URI.create(normalizeBaseUrl(settings.baseUrl()) + "/v1/chat/completions"))
-                .timeout(Duration.ofSeconds(120))
+                .timeout(readTimeout)
                 .header("Authorization", "Bearer " + settings.apiKey())
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(payload), StandardCharsets.UTF_8))
@@ -409,10 +411,58 @@ public class InterviewDialogueAiService {
 
     private String summarizeResume(String resumeText) {
         String normalized = safe(resumeText).replaceAll("\\s+", " ").trim();
-        if (normalized.length() <= 800) {
+        if (normalized.length() <= MAX_RESUME_SUMMARY_CHARS) {
             return normalized;
         }
-        return normalized.substring(0, 800);
+        return normalized.substring(0, MAX_RESUME_SUMMARY_CHARS);
+    }
+
+    /**
+     * Match the model-selected follow-up against the candidate list. The model often trims
+     * punctuation or changes case/whitespace, so compare exactly first and then on a normalized
+     * form. Return the canonical candidate text when matched, otherwise {@code null}.
+     */
+    private String matchFollowUpCandidate(String selected, List<String> candidates) {
+        if (selected == null || selected.isBlank()) {
+            return null;
+        }
+        for (String candidate : candidates) {
+            if (candidate == null) {
+                continue;
+            }
+            if (selected.equals(candidate)) {
+                return candidate;
+            }
+        }
+
+        String normalizedSelected = normalizeForMatch(selected);
+        if (normalizedSelected.isBlank()) {
+            return null;
+        }
+        for (String candidate : candidates) {
+            if (candidate == null) {
+                continue;
+            }
+            if (normalizedSelected.equals(normalizeForMatch(candidate))) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    private String normalizeForMatch(String value) {
+        return safe(value)
+            .toLowerCase(Locale.ROOT)
+            .replaceAll("[\\p{Punct}\\p{IsPunctuation}\\s]+", "");
+    }
+
+    private void requireSuccessfulStatus(int statusCode, String body) {
+        if (statusCode == 401) {
+            throw new BusinessException(ErrorCode.AI_API_KEY_INVALID, "AI Key 无效，请在管理员后台更新后重试");
+        }
+        if (statusCode < 200 || statusCode >= 300) {
+            throw new BusinessException(ErrorCode.AI_SERVICE_ERROR, simplifyError(body));
+        }
     }
 
     private boolean looksLikeGiveUp(String answer) {

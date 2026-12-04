@@ -475,6 +475,10 @@ public class InterviewSessionService {
 
     private AdvanceSessionResult advanceSession(String userId, SubmitAnswerRequest request) {
         CachedSession session = getOrRestoreSession(userId, request.sessionId());
+        if (session.getStatus() == SessionStatus.COMPLETED || session.getStatus() == SessionStatus.EVALUATED) {
+            throw new BusinessException(ErrorCode.INTERVIEW_ALREADY_COMPLETED);
+        }
+
         List<InterviewQuestionDTO> questions = new ArrayList<>(session.getQuestions(objectMapper));
 
         int index = request.questionIndex();
@@ -633,11 +637,16 @@ public class InterviewSessionService {
             return false;
         }
 
-        boolean looksLikeGiveUp = GIVE_UP_ANSWER_TOKENS.stream()
-            .map(this::normalizeAnswer)
-            .anyMatch(normalized::contains);
+        // A short answer that is (or contains) an explicit give-up token means the candidate has
+        // nothing more to offer, so the interviewer should move on instead of grilling further.
+        // Keep the length guard so a long, substantive answer that merely mentions a token such as
+        // "我之前不太清楚..." is not misclassified as giving up.
+        boolean looksLikeGiveUp = normalized.length() <= 16
+            && GIVE_UP_ANSWER_TOKENS.stream()
+                .map(this::normalizeAnswer)
+                .anyMatch(token -> normalized.equals(token) || normalized.contains(token));
         if (looksLikeGiveUp) {
-            return true;
+            return false;
         }
 
         int answerLength = normalized.length();
