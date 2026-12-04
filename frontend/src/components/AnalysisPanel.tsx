@@ -70,14 +70,20 @@ export default function AnalysisPanel({
   }, [analysis]);
 
   const suggestionsByPriority = useMemo(() => {
-    if (!analysis?.suggestions) return { high: [], medium: [], low: [] };
+    const grouped: { high: any[]; medium: any[]; low: any[] } = { high: [], medium: [], low: [] };
+    if (!Array.isArray(analysis?.suggestions)) return grouped;
 
-    const suggestions = analysis.suggestions;
-    return {
-      high: suggestions.filter((s: any) => s.priority === '高'),
-      medium: suggestions.filter((s: any) => s.priority === '中'),
-      low: suggestions.filter((s: any) => s.priority === '低')
+    const normalizePriority = (priority: unknown): 'high' | 'medium' | 'low' => {
+      const value = typeof priority === 'string' ? priority.trim().toLowerCase() : '';
+      if (['high', '高', 'p0', 'p1'].includes(value)) return 'high';
+      if (['low', '低', 'p3'].includes(value)) return 'low';
+      return 'medium';
     };
+
+    for (const suggestion of analysis.suggestions) {
+      grouped[normalizePriority(suggestion?.priority)].push(suggestion);
+    }
+    return grouped;
   }, [analysis]);
 
   const getPriorityColor = (priority: string) => {

@@ -29,11 +29,11 @@ public record ResumeAnalysisResponse(
      * 各维度评分详情
      */
     public record ScoreDetail(
-        int contentScore,       // 内容完整性 (0-25)
-        int structureScore,     // 结构清晰度 (0-20)
-        int skillMatchScore,    // 技能匹配度 (0-25)
-        int expressionScore,    // 表达专业性 (0-15)
-        int projectScore        // 项目经验 (0-15)
+        int contentScore,       // 内容完整性 (0-15)
+        int structureScore,     // 结构清晰度与术语规范 (0-15)
+        int skillMatchScore,    // 技能匹配度 (0-20)
+        int expressionScore,    // 表达专业性 (0-10)
+        int projectScore        // 项目/经历深度 (0-40)
     ) {}
     
     /**

@@ -1,57 +1,53 @@
 package interview.guide.modules.resume.service;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import interview.guide.common.ai.AdminRuntimeAiInvoker;
 import interview.guide.common.ai.AiErrorMessageHelper;
 import interview.guide.common.exception.BusinessException;
 import interview.guide.common.exception.ErrorCode;
-import interview.guide.modules.admin.service.AdminResumeAiSettingsService;
 import interview.guide.modules.interview.model.ResumeAnalysisResponse;
 import interview.guide.modules.interview.model.ResumeAnalysisResponse.ScoreDetail;
 import interview.guide.modules.interview.model.ResumeAnalysisResponse.Suggestion;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.Resource;
-import org.springframework.http.HttpHeaders;
-import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
-import org.springframework.web.client.RestClient;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.time.Duration;
-import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
+import java.util.Locale;
+import java.util.Objects;
 
 @Slf4j
 @Service
 public class ResumeGradingService {
 
-    private final AdminResumeAiSettingsService adminResumeAiSettingsService;
-    private final ObjectMapper objectMapper;
+    private static final int PROJECT_FULL_MARK = 40;
+    private static final int SKILL_MATCH_FULL_MARK = 20;
+    private static final int CONTENT_FULL_MARK = 15;
+    private static final int STRUCTURE_FULL_MARK = 15;
+    private static final int EXPRESSION_FULL_MARK = 10;
+    private static final int OVERALL_FULL_MARK = 100;
+
+    private static final String DEFAULT_CATEGORY = "综合";
+    private static final String DEFAULT_ISSUE = "建议进一步完善";
+    private static final String DEFAULT_RECOMMENDATION = "请补充与目标岗位相关的具体细节与量化结果。";
+    private static final String DEFAULT_SUMMARY = "暂无总结";
+
+    private final AdminRuntimeAiInvoker adminRuntimeAiInvoker;
     private final String systemPromptTemplate;
     private final String userPromptTemplate;
     private final double temperature;
-    private final Duration connectTimeout;
-    private final Duration readTimeout;
 
     public ResumeGradingService(
-        AdminResumeAiSettingsService adminResumeAiSettingsService,
-        ObjectMapper objectMapper,
+        AdminRuntimeAiInvoker adminRuntimeAiInvoker,
         @Value("${spring.ai.openai.chat.options.temperature:0.2}") double temperature,
-        @Value("${app.resume-scoring.connect-timeout-ms:15000}") long connectTimeoutMs,
-        @Value("${app.resume-scoring.read-timeout-ms:90000}") long readTimeoutMs,
         @Value("classpath:prompts/resume-analysis-system.st") Resource systemPromptResource,
         @Value("classpath:prompts/resume-analysis-user.st") Resource userPromptResource
     ) throws IOException {
-        this.adminResumeAiSettingsService = adminResumeAiSettingsService;
-        this.objectMapper = objectMapper;
+        this.adminRuntimeAiInvoker = adminRuntimeAiInvoker;
         this.temperature = temperature;
-        this.connectTimeout = Duration.ofMillis(Math.max(connectTimeoutMs, 1000));
-        this.readTimeout = Duration.ofMillis(Math.max(readTimeoutMs, 1000));
         this.systemPromptTemplate = systemPromptResource.getContentAsString(StandardCharsets.UTF_8);
         this.userPromptTemplate = userPromptResource.getContentAsString(StandardCharsets.UTF_8);
     }
@@ -60,16 +56,31 @@ public class ResumeGradingService {
         // AI辅助生成：DeepSeek-R1, 2026-05-05
         log.info("Start resume analysis, length: {}", resumeText.length());
         try {
-            AdminResumeAiSettingsService.ResumeAiRuntimeSettings settings = adminResumeAiSettingsService.getRuntimeSettings();
-            log.info("Resume scoring runtime settings: baseUrl={}, model={}",
-                normalizeBaseUrl(settings.baseUrl()), settings.model());
-            String completionText = callChatCompletion(settings, buildSystemPrompt(), buildUserPrompt(resumeText));
-            ResumeAnalysisResponse response = parseAnalysisResponse(completionText, resumeText);
+            ResumeAnalysisDto dto = adminRuntimeAiInvoker.invokeStructured(
+                buildSystemPrompt(),
+                buildUserPrompt(resumeText),
+                temperature,
+                ResumeAnalysisDto.class,
+                ErrorCode.RESUME_ANALYSIS_FAILED,
+                "简历分析失败：",
+                "简历分析",
+                log
+            );
+            ResumeAnalysisResponse response = toAnalysisResponse(dto, resumeText);
             log.info("Resume analysis finished. Score: {}", response.overallScore());
             return response;
+        } catch (BusinessException exception) {
+            // 保留已经带有业务语义与用户提示的异常，交给上层标记 FAILED 并触发重试
+            throw exception;
         } catch (Exception exception) {
             log.error("Resume analysis failed: {}", exception.getMessage(), exception);
-            return createErrorResponse(resumeText, exception.getMessage());
+            throw new BusinessException(
+                ErrorCode.RESUME_ANALYSIS_FAILED,
+                AiErrorMessageHelper.toUserMessage(
+                    exception.getMessage(),
+                    "简历分析暂时不可用，请稍后重试；如持续失败请联系管理员。"
+                )
+            );
         }
     }
 
@@ -105,135 +116,121 @@ Output must strictly follow this schema:
         return userPromptTemplate.replace("{resumeText}", resumeText);
     }
 
-    private String callChatCompletion(
-        AdminResumeAiSettingsService.ResumeAiRuntimeSettings settings,
-        String systemPrompt,
-        String userPrompt
-    ) {
-        if (settings.apiKey() == null || settings.apiKey().isBlank()) {
-            throw new BusinessException(ErrorCode.AI_API_KEY_INVALID, "Resume scoring API key is not configured.");
+    private ResumeAnalysisResponse toAnalysisResponse(ResumeAnalysisDto dto, String originalText) {
+        if (dto == null) {
+            throw new BusinessException(ErrorCode.RESUME_ANALYSIS_FAILED, "AI 未返回可用的简历分析结果。");
         }
 
-        String endpoint = normalizeBaseUrl(settings.baseUrl()) + "/v1/chat/completions";
-        RestClient restClient = buildRestClient(endpoint);
+        ResumeScoreDetailDto detail = dto.scoreDetail();
+        int contentScore = clampDimension(detail == null ? null : detail.contentScore(), CONTENT_FULL_MARK);
+        int structureScore = clampDimension(detail == null ? null : detail.structureScore(), STRUCTURE_FULL_MARK);
+        int skillMatchScore = clampDimension(detail == null ? null : detail.skillMatchScore(), SKILL_MATCH_FULL_MARK);
+        int expressionScore = clampDimension(detail == null ? null : detail.expressionScore(), EXPRESSION_FULL_MARK);
+        int projectScore = clampDimension(detail == null ? null : detail.projectScore(), PROJECT_FULL_MARK);
 
-        Map<String, Object> payload = new HashMap<>();
-        payload.put("model", settings.model());
-        payload.put("temperature", temperature);
-        payload.put("response_format", Map.of("type", "json_object"));
-        payload.put("messages", List.of(
-            Map.of("role", "system", "content", systemPrompt),
-            Map.of("role", "user", "content", userPrompt)
-        ));
-
-        String responseBody;
-        try {
-            responseBody = restClient.post()
-                .header(HttpHeaders.AUTHORIZATION, "Bearer " + settings.apiKey())
-                .contentType(MediaType.APPLICATION_JSON)
-                .accept(MediaType.APPLICATION_JSON)
-                .body(payload)
-                .retrieve()
-                .body(String.class);
-        } catch (Exception exception) {
-            throw new BusinessException(
-                ErrorCode.AI_SERVICE_ERROR,
-                AiErrorMessageHelper.toUserMessage(
-                    exception.getMessage(),
-                    "简历分析暂时不可用，请稍后重试；如持续失败请联系管理员。"
-                )
-            );
-        }
-
-        try {
-            JsonNode root = objectMapper.readTree(responseBody);
-            JsonNode contentNode = root.path("choices").path(0).path("message").path("content");
-            if (contentNode.isMissingNode() || contentNode.asText().isBlank()) {
-                throw new BusinessException(ErrorCode.RESUME_ANALYSIS_FAILED, "No valid content returned by the scoring API.");
-            }
-            return contentNode.asText();
-        } catch (IOException exception) {
-            throw new BusinessException(ErrorCode.RESUME_ANALYSIS_FAILED, "Unable to parse scoring response.");
-        }
-    }
-
-    private ResumeAnalysisResponse parseAnalysisResponse(String jsonText, String originalText) {
-        try {
-            JsonNode root = objectMapper.readTree(jsonText);
-            JsonNode detailNode = root.path("scoreDetail");
-
-            ScoreDetail scoreDetail = new ScoreDetail(
-                detailNode.path("contentScore").asInt(0),
-                detailNode.path("structureScore").asInt(0),
-                detailNode.path("skillMatchScore").asInt(0),
-                detailNode.path("expressionScore").asInt(0),
-                detailNode.path("projectScore").asInt(0)
-            );
-
-            List<String> strengths = root.path("strengths").isArray()
-                ? objectMapper.readerForListOf(String.class).readValue(root.path("strengths"))
-                : List.of();
-
-            List<Suggestion> suggestions = new ArrayList<>();
-            JsonNode suggestionsNode = root.path("suggestions");
-            if (suggestionsNode.isArray()) {
-                for (JsonNode item : suggestionsNode) {
-                    suggestions.add(new Suggestion(
-                        item.path("category").asText("General"),
-                        item.path("priority").asText("Medium"),
-                        item.path("issue").asText("Needs improvement"),
-                        item.path("recommendation").asText("Please add more role-relevant details.")
-                    ));
-                }
-            }
-
-            return new ResumeAnalysisResponse(
-                root.path("overallScore").asInt(0),
-                scoreDetail,
-                root.path("summary").asText("No summary"),
-                strengths,
-                suggestions,
-                originalText
-            );
-        } catch (Exception exception) {
-            throw new BusinessException(ErrorCode.RESUME_ANALYSIS_FAILED, "Unable to parse scoring result: " + exception.getMessage());
-        }
-    }
-
-    private RestClient buildRestClient(String endpoint) {
-        SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
-        requestFactory.setConnectTimeout(connectTimeout);
-        requestFactory.setReadTimeout(readTimeout);
-        return RestClient.builder()
-            .baseUrl(endpoint)
-            .requestFactory(requestFactory)
-            .build();
-    }
-
-    private String normalizeBaseUrl(String baseUrl) {
-        String value = (baseUrl == null || baseUrl.isBlank())
-            ? "https://dashscope.aliyuncs.com/compatible-mode"
-            : baseUrl.trim();
-        return value.endsWith("/") ? value.substring(0, value.length() - 1) : value;
-    }
-
-    private ResumeAnalysisResponse createErrorResponse(String originalText, String errorMessage) {
-        String userMessage = AiErrorMessageHelper.toUserMessage(
-            errorMessage,
-            "简历分析暂时不可用，请稍后重试；如持续失败请联系管理员。"
-        );
-        return new ResumeAnalysisResponse(
+        // 总分由 Java 根据五个已裁剪维度确定性地求和，避免采信模型错误的算术结果
+        int overallScore = clamp(
+            projectScore + skillMatchScore + contentScore + structureScore + expressionScore,
             0,
-            new ScoreDetail(0, 0, 0, 0, 0),
-            userMessage,
-            List.of(),
-            List.of(new Suggestion(
-                "System",
-                "High",
-                "当前无法完成简历分析",
-                "请稍后重试；如持续失败请联系管理员检查 AI 服务配置和额度。"
-            )),
+            OVERALL_FULL_MARK
+        );
+
+        ScoreDetail scoreDetail = new ScoreDetail(
+            contentScore,
+            structureScore,
+            skillMatchScore,
+            expressionScore,
+            projectScore
+        );
+
+        List<String> strengths = dto.strengths() == null
+            ? List.of()
+            : dto.strengths().stream()
+                .filter(Objects::nonNull)
+                .map(String::trim)
+                .filter(item -> !item.isBlank())
+                .toList();
+
+        List<Suggestion> suggestions = dto.suggestions() == null
+            ? List.of()
+            : dto.suggestions().stream()
+                .filter(Objects::nonNull)
+                .map(this::toSuggestion)
+                .toList();
+
+        return new ResumeAnalysisResponse(
+            overallScore,
+            scoreDetail,
+            normalizeText(dto.summary(), DEFAULT_SUMMARY),
+            strengths,
+            suggestions,
             originalText
         );
+    }
+
+    private Suggestion toSuggestion(ResumeSuggestionDto dto) {
+        return new Suggestion(
+            normalizeText(dto.category(), DEFAULT_CATEGORY),
+            normalizePriority(dto.priority()),
+            normalizeText(dto.issue(), DEFAULT_ISSUE),
+            normalizeText(dto.recommendation(), DEFAULT_RECOMMENDATION)
+        );
+    }
+
+    private String normalizePriority(String rawPriority) {
+        String value = rawPriority == null ? "" : rawPriority.trim().toLowerCase(Locale.ROOT);
+        return switch (value) {
+            case "high", "高", "p0", "p1" -> "高";
+            case "low", "低", "p3" -> "低";
+            default -> "中";
+        };
+    }
+
+    private String normalizeText(String rawValue, String fallback) {
+        if (rawValue == null) {
+            return fallback;
+        }
+        String value = rawValue.trim();
+        return value.isEmpty() ? fallback : value;
+    }
+
+    private int clampDimension(Integer rawScore, int fullMark) {
+        if (rawScore == null) {
+            return 0;
+        }
+        return clamp(rawScore, 0, fullMark);
+    }
+
+    private int clamp(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record ResumeAnalysisDto(
+        Integer overallScore,
+        ResumeScoreDetailDto scoreDetail,
+        String summary,
+        List<String> strengths,
+        List<ResumeSuggestionDto> suggestions
+    ) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record ResumeScoreDetailDto(
+        Integer contentScore,
+        Integer structureScore,
+        Integer skillMatchScore,
+        Integer expressionScore,
+        Integer projectScore
+    ) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record ResumeSuggestionDto(
+        String category,
+        String priority,
+        String issue,
+        String recommendation
+    ) {
     }
 }
