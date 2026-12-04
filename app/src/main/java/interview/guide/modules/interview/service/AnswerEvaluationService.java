@@ -26,6 +26,10 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
 import java.util.stream.Collectors;
 
 /**
@@ -36,6 +40,7 @@ import java.util.stream.Collectors;
 public class AnswerEvaluationService {
     
     private static final Logger log = LoggerFactory.getLogger(AnswerEvaluationService.class);
+    private static final int MAX_RESUME_CONTEXT_CHARS = 3000;
     private static final Set<String> GIVE_UP_ANSWER_TOKENS = Set.of(
         "不知道", "不清楚", "不太清楚", "不会", "没学过", "忘了", "忘记了", "不太会",
         "不太懂", "不会做", "答不上来", "答不出来", "没思路", "跳过", "不了解",
@@ -116,10 +121,11 @@ public class AnswerEvaluationService {
         log.info("开始评估面试: {}, 共{}题", sessionId, questions.size());
         
         try {
-            // 简历摘要（限制长度）
-            String resumeSummary = resumeText.length() > 500 
-                ? resumeText.substring(0, 500) + "..." 
-                : resumeText;
+            // 简历摘要（限制长度，保留项目经历等关键信息）
+            String safeResumeText = resumeText == null ? "" : resumeText;
+            String resumeSummary = safeResumeText.length() > MAX_RESUME_CONTEXT_CHARS
+                ? safeResumeText.substring(0, MAX_RESUME_CONTEXT_CHARS) + "..."
+                : safeResumeText;
 
             // 分批评估，避免单次上下文过大导致 token 超限
             List<BatchEvaluationResult> batchResults = evaluateInBatches(sessionId, resumeSummary, questions);
@@ -128,15 +134,25 @@ public class AnswerEvaluationService {
             String fallbackOverallFeedback = mergeOverallFeedback(batchResults);
             List<String> fallbackStrengths = mergeListItems(batchResults, true);
             List<String> fallbackImprovements = mergeListItems(batchResults, false);
-            FinalSummaryDTO finalSummary = summarizeBatchResults(
-                sessionId,
-                resumeSummary,
-                questions,
-                mergedEvaluations,
-                fallbackOverallFeedback,
-                fallbackStrengths,
-                fallbackImprovements
-            );
+            FinalSummaryDTO finalSummary;
+            if (batchResults.size() == 1 && hasUsableBatchSummary(batchResults.get(0))) {
+                // 单批次已生成可用的综合评价，跳过冗余的二次汇总调用
+                finalSummary = new FinalSummaryDTO(
+                    fallbackOverallFeedback,
+                    fallbackStrengths,
+                    fallbackImprovements
+                );
+            } else {
+                finalSummary = summarizeBatchResults(
+                    sessionId,
+                    resumeSummary,
+                    questions,
+                    mergedEvaluations,
+                    fallbackOverallFeedback,
+                    fallbackStrengths,
+                    fallbackImprovements
+                );
+            }
 
             // 转换为业务对象
             return convertToReport(
@@ -177,14 +193,79 @@ public class AnswerEvaluationService {
         String resumeSummary,
         List<InterviewQuestionDTO> questions
     ) {
-        List<BatchEvaluationResult> results = new ArrayList<>();
-        for (int start = 0; start < questions.size(); start += evaluationBatchSize) {
-            int end = Math.min(start + evaluationBatchSize, questions.size());
-            List<InterviewQuestionDTO> batchQuestions = questions.subList(start, end);
-            EvaluationReportDTO report = evaluateBatch(sessionId, resumeSummary, batchQuestions, start, end);
-            results.add(new BatchEvaluationResult(start, end, report));
+        if (questions.isEmpty()) {
+            return List.of();
         }
-        return results;
+
+        // 单批次直接在调用线程执行，避免线程调度开销
+        if (questions.size() <= evaluationBatchSize) {
+            EvaluationReportDTO report = evaluateBatch(sessionId, resumeSummary, questions, 0, questions.size());
+            return List.of(new BatchEvaluationResult(0, questions.size(), report));
+        }
+
+        List<CompletableFuture<BatchEvaluationResult>> futures = new ArrayList<>();
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int start = 0; start < questions.size(); start += evaluationBatchSize) {
+                int end = Math.min(start + evaluationBatchSize, questions.size());
+                int batchStart = start;
+                int batchEnd = end;
+                List<InterviewQuestionDTO> batchQuestions = questions.subList(start, end);
+                futures.add(CompletableFuture.supplyAsync(
+                    () -> new BatchEvaluationResult(
+                        batchStart,
+                        batchEnd,
+                        evaluateBatch(sessionId, resumeSummary, batchQuestions, batchStart, batchEnd)
+                    ),
+                    executor
+                ));
+            }
+
+            // 按提交顺序收集，保证批次结果顺序稳定
+            List<BatchEvaluationResult> results = new ArrayList<>(futures.size());
+            for (CompletableFuture<BatchEvaluationResult> future : futures) {
+                results.add(awaitBatchResult(future));
+            }
+            return results;
+        }
+    }
+
+    private BatchEvaluationResult awaitBatchResult(CompletableFuture<BatchEvaluationResult> future) {
+        try {
+            return future.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new BusinessException(ErrorCode.INTERVIEW_EVALUATION_FAILED, "面试评估被中断");
+        } catch (ExecutionException e) {
+            throw unwrapBatchFailure(e.getCause() != null ? e.getCause() : e);
+        } catch (CompletionException e) {
+            throw unwrapBatchFailure(e.getCause() != null ? e.getCause() : e);
+        }
+    }
+
+    private RuntimeException unwrapBatchFailure(Throwable cause) {
+        if (cause instanceof BusinessException businessException) {
+            return businessException;
+        }
+        if (cause instanceof RuntimeException runtimeException) {
+            return runtimeException;
+        }
+        if (cause instanceof Error error) {
+            throw error;
+        }
+        return new BusinessException(
+            ErrorCode.INTERVIEW_EVALUATION_FAILED,
+            "面试评估失败：" + (cause != null ? cause.getMessage() : "unknown")
+        );
+    }
+
+    private boolean hasUsableBatchSummary(BatchEvaluationResult batchResult) {
+        EvaluationReportDTO report = batchResult != null ? batchResult.report() : null;
+        if (report == null || report.overallFeedback() == null || report.overallFeedback().isBlank()) {
+            return false;
+        }
+        boolean hasStrengths = report.strengths() != null && !report.strengths().isEmpty();
+        boolean hasImprovements = report.improvements() != null && !report.improvements().isEmpty();
+        return hasStrengths || hasImprovements;
     }
 
     private EvaluationReportDTO evaluateBatch(
