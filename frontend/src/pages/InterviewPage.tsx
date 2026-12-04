@@ -13,6 +13,13 @@ import type {
 
 type InterviewStage = 'config' | 'interview';
 
+function getErrorMessage(error: unknown, fallback: string) {
+  if (error instanceof Error && error.message.trim()) {
+    return error.message.trim();
+  }
+  return fallback;
+}
+
 interface InterviewProps {
   resumeText: string;
   resumeId?: number;
@@ -259,7 +266,7 @@ export default function InterviewPage({ resumeText, resumeId, onBack, onIntervie
 
       setStage('interview');
     } catch (exception) {
-      setError('创建面试失败，请重试。');
+      setError(getErrorMessage(exception, '创建面试失败，请重试。'));
       console.error(exception);
       setForceCreateNew(false);
     } finally {
@@ -408,6 +415,21 @@ export default function InterviewPage({ resumeText, resumeId, onBack, onIntervie
       applyInterviewProgress(answerText, outcome);
     } catch (exception) {
       console.error('流式回答失败，尝试回退普通模式', exception);
+      const metaEvent = latestMeta as InterviewStreamMetaEvent | null;
+      if (metaEvent) {
+        console.warn('流式回答在 meta 后中断，直接使用 meta 推进，避免重复提交', exception);
+        setMessages((previous) =>
+          updateStreamingMessage(previous, (message) => ({
+            ...message,
+            content: message.content || buildInterviewerMessage(metaEvent.nextQuestion),
+            streaming: false,
+            category: metaEvent.nextQuestion?.category || message.category,
+          }))
+        );
+        applyInterviewProgress(answerText, metaEvent);
+        return;
+      }
+
       try {
         const response = await interviewApi.submitAnswer({
           sessionId: session.sessionId,
@@ -438,7 +460,7 @@ export default function InterviewPage({ resumeText, resumeId, onBack, onIntervie
         });
       } catch (fallbackException) {
         console.error('提交回答失败', fallbackException);
-        setError('提交回答失败，请重试。');
+        setError(getErrorMessage(fallbackException, '提交回答失败，请重试。'));
         setMessages((previous) => previous.slice(0, Math.max(previous.length - 2, 0)));
         setAnswer(answerText);
       }
@@ -458,7 +480,7 @@ export default function InterviewPage({ resumeText, resumeId, onBack, onIntervie
       setShowCompleteConfirm(false);
       onInterviewComplete(session.sessionId);
     } catch (exception) {
-      setError('提前结束失败，请重试。');
+      setError(getErrorMessage(exception, '提前结束失败，请重试。'));
       console.error(exception);
     } finally {
       setIsSubmitting(false);
@@ -482,8 +504,23 @@ export default function InterviewPage({ resumeText, resumeId, onBack, onIntervie
   );
 
   const renderInterview = () => {
-    if (!session || !currentQuestion) {
+    if (!session) {
       return null;
+    }
+
+    if (!currentQuestion) {
+      return (
+        <div className="mx-auto flex h-[calc(100vh-200px)] max-w-5xl flex-col items-center justify-center gap-4 rounded-2xl border border-slate-100 bg-white p-10 text-center shadow-sm dark:border-slate-700 dark:bg-slate-800 dark:shadow-slate-900/50">
+          <motion.div
+            className="h-10 w-10 rounded-full border-4 border-slate-200 border-t-primary-500 dark:border-slate-700 dark:border-t-white"
+            animate={{ rotate: 360 }}
+            transition={{ duration: 1, repeat: Infinity, ease: 'linear' }}
+          />
+          <p className="text-base font-medium text-slate-700 dark:text-slate-200">
+            本轮面试已完成，正在跳转评估报告...
+          </p>
+        </div>
+      );
     }
 
     return (
@@ -501,6 +538,8 @@ export default function InterviewPage({ resumeText, resumeId, onBack, onIntervie
         isRecording={isRecording}
         onStartRecording={startRecording}
         onStopRecording={stopRecording}
+        error={error}
+        onDismissError={() => setError('')}
       />
     );
   };

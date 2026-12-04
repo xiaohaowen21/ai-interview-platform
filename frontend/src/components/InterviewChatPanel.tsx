@@ -7,6 +7,7 @@ import {
   PauseCircle,
   Send,
   User,
+  X,
 } from 'lucide-react';
 import type { InterviewQuestion, InterviewSession } from '../types/interview';
 
@@ -32,6 +33,8 @@ interface InterviewChatPanelProps {
   isRecording: boolean;
   onStartRecording: () => void;
   onStopRecording: () => void;
+  error?: string;
+  onDismissError?: () => void;
 }
 
 export default function InterviewChatPanel({
@@ -47,6 +50,8 @@ export default function InterviewChatPanel({
   isRecording,
   onStartRecording,
   onStopRecording,
+  error,
+  onDismissError,
 }: InterviewChatPanelProps) {
   const virtuosoRef = useRef<VirtuosoHandle>(null);
 
@@ -65,6 +70,21 @@ export default function InterviewChatPanel({
 
   return (
     <div className="mx-auto flex h-[calc(100vh-200px)] max-w-5xl flex-col">
+      {error && (
+        <div className="mb-4 flex items-start justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-600 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300">
+          <span className="leading-6">{error}</span>
+          {onDismissError && (
+            <button
+              type="button"
+              onClick={onDismissError}
+              aria-label="关闭错误提示"
+              className="rounded-lg p-1 text-red-500 transition hover:bg-red-100 dark:text-red-300 dark:hover:bg-red-900/40"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+      )}
       <div className="mb-4 rounded-2xl border border-slate-100 bg-white p-6 shadow-sm dark:border-slate-700 dark:bg-slate-800 dark:shadow-slate-900/50">
         <div className="mb-3 flex items-center justify-between">
           <span className="text-sm font-semibold text-slate-700 dark:text-slate-300">

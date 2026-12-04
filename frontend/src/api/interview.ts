@@ -14,12 +14,43 @@ function getApiBaseUrl() {
   return request.getInstance().defaults.baseURL || '';
 }
 
+async function fetchWithTimeout(input: RequestInfo | URL, init: RequestInit, timeoutMs: number) {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, {
+      ...init,
+      signal: controller.signal,
+    });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw new Error('请求超时，请稍后重试');
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 async function readErrorMessage(response: Response): Promise<string> {
   try {
     const data = (await response.json()) as { message?: string; code?: number };
     return data?.message || '请求失败，请重试';
   } catch {
     return '请求失败，请重试';
+  }
+}
+
+function parseStreamEvent(raw: string): InterviewStreamEvent | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  try {
+    return JSON.parse(trimmed) as InterviewStreamEvent;
+  } catch (error) {
+    console.warn('跳过无法解析的流式响应片段', raw, error);
+    return null;
   }
 }
 
@@ -59,14 +90,14 @@ export const interviewApi = {
 
     Object.assign(headers, getAuthHeaders());
 
-    const response = await fetch(`${getApiBaseUrl()}/api/interview/sessions/${req.sessionId}/answers/stream`, {
+    const response = await fetchWithTimeout(`${getApiBaseUrl()}/api/interview/sessions/${req.sessionId}/answers/stream`, {
       method: 'POST',
       headers,
       body: JSON.stringify({
         questionIndex: req.questionIndex,
         answer: req.answer,
       }),
-    });
+    }, 180000);
 
     if (!response.ok || !response.body) {
       throw new Error(await readErrorMessage(response));
@@ -87,17 +118,19 @@ export const interviewApi = {
       buffer = lines.pop() || '';
 
       for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) {
-          continue;
+        const event = parseStreamEvent(line);
+        if (event) {
+          handlers.onEvent(event);
         }
-        handlers.onEvent(JSON.parse(trimmed) as InterviewStreamEvent);
       }
     }
 
     const tail = buffer.trim();
     if (tail) {
-      handlers.onEvent(JSON.parse(tail) as InterviewStreamEvent);
+      const event = parseStreamEvent(tail);
+      if (event) {
+        handlers.onEvent(event);
+      }
     }
   },
 

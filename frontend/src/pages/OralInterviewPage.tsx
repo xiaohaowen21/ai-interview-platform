@@ -289,6 +289,11 @@ export default function OralInterviewPage({ sessionId, onBack, onInterviewComple
   const recordingPeakRef = useRef(0);
   const isMountedRef = useRef(true);
   const speakingTokenRef = useRef(0);
+  const personasRef = useRef(personas);
+
+  useEffect(() => {
+    personasRef.current = personas;
+  }, [personas]);
 
   const personaKey = useMemo(() => persona?.key ?? DEFAULT_ORAL_PERSONA_KEY, [persona?.key]);
   const recognitionSupported = useMemo(() => Boolean(getSpeechRecognitionCtor()), []);
@@ -373,11 +378,21 @@ export default function OralInterviewPage({ sessionId, onBack, onInterviewComple
   }, []);
 
   useEffect(() => {
+    const resolvedPersona =
+      getOralPersonaByStyleFromList(session?.interviewerStyle, personas)
+      ?? personas.find((item) => item.key === parseOralPersonaKey(session?.interviewerStyle))
+      ?? personas.find((item) => item.key === DEFAULT_ORAL_PERSONA_KEY)
+      ?? null;
+    if (resolvedPersona) {
+      setPersona(resolvedPersona);
+    }
+  }, [personas, session?.interviewerStyle]);
+
+  useEffect(() => {
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) {
       return;
     }
-
     const recognition = new Ctor();
     recognition.lang = 'zh-CN';
     recognition.continuous = true;
@@ -763,43 +778,59 @@ export default function OralInterviewPage({ sessionId, onBack, onInterviewComple
       enqueueSpeechText(chunk, styleHint, speakingToken, false);
     };
 
-    await oralInterviewApi.submitAnswerStream(req, {
-      onEvent: (event) => {
-        if (event.type === 'meta') {
-          metaEvent = event;
-          return;
-        }
-        if (event.type === 'chunk') {
-          appendChunk(event.content);
-          return;
-        }
-        if (event.type === 'done') {
-          doneEvent = event;
-          doneMessage = event.message?.trim() ?? '';
-          const normalizedMessage = doneMessage;
-          if (!normalizedMessage) {
+    try {
+      await oralInterviewApi.submitAnswerStream(req, {
+        onEvent: (event) => {
+          if (event.type === 'meta') {
+            metaEvent = event;
             return;
           }
-
-          if (!fullMessage) {
-            appendChunk(normalizedMessage);
+          if (event.type === 'chunk') {
+            appendChunk(event.content);
             return;
           }
+          if (event.type === 'done') {
+            doneEvent = event;
+            doneMessage = event.message?.trim() ?? '';
+            const normalizedMessage = doneMessage;
+            if (!normalizedMessage) {
+              return;
+            }
 
-          if (normalizedMessage.startsWith(fullMessage)) {
-            appendChunk(normalizedMessage.slice(fullMessage.length));
-            return;
-          }
+            if (!fullMessage) {
+              appendChunk(normalizedMessage);
+              return;
+            }
 
-          if (normalizedMessage !== fullMessage) {
-            fullMessage = '';
-            streamedSpeechBufferRef.current = '';
-            speechQueueRef.current = [];
-            appendChunk(normalizedMessage);
+            if (normalizedMessage.startsWith(fullMessage)) {
+              appendChunk(normalizedMessage.slice(fullMessage.length));
+              return;
+            }
+
+            if (normalizedMessage !== fullMessage) {
+              fullMessage = '';
+              streamedSpeechBufferRef.current = '';
+              speechQueueRef.current = [];
+              appendChunk(normalizedMessage);
+            }
           }
-        }
-      },
-    });
+        },
+      });
+    } catch (error) {
+      const receivedMeta = metaEvent as InterviewStreamMetaEvent | null;
+      if (!receivedMeta) {
+        throw error;
+      }
+
+      console.warn('Oral stream interrupted after meta, continuing with meta', error);
+      enqueueSpeechText('', styleHint, speakingToken, true);
+      await waitForSpeechQueue();
+      return {
+        doneEvent: null,
+        metaEvent: receivedMeta,
+        spokenMessage: fullMessage.trim(),
+      };
+    }
 
     enqueueSpeechText('', styleHint, speakingToken, true);
     await waitForSpeechQueue();
@@ -971,9 +1002,9 @@ export default function OralInterviewPage({ sessionId, onBack, onInterviewComple
         }
 
         const resolvedPersona =
-          getOralPersonaByStyleFromList(data.interviewerStyle, personas)
-          ?? personas.find((item) => item.key === parseOralPersonaKey(data.interviewerStyle))
-          ?? personas.find((item) => item.key === DEFAULT_ORAL_PERSONA_KEY)
+          getOralPersonaByStyleFromList(data.interviewerStyle, personasRef.current)
+          ?? personasRef.current.find((item) => item.key === parseOralPersonaKey(data.interviewerStyle))
+          ?? personasRef.current.find((item) => item.key === DEFAULT_ORAL_PERSONA_KEY)
           ?? null;
 
         setPersona(resolvedPersona);
@@ -992,7 +1023,7 @@ export default function OralInterviewPage({ sessionId, onBack, onInterviewComple
       } catch (exception) {
         console.error(exception);
         if (mounted) {
-          setError('加载语音面试失败，请返回后重试。');
+          setError(getErrorMessage(exception, '加载语音面试失败，请返回后重试。'));
           setStage('waitingStart');
         }
       }
@@ -1002,7 +1033,7 @@ export default function OralInterviewPage({ sessionId, onBack, onInterviewComple
     return () => {
       mounted = false;
     };
-  }, [enterPostInterviewFlow, personas, sessionId]);
+  }, [enterPostInterviewFlow, sessionId]);
 
   const handleStartInterview = useCallback(async () => {
     if (stage !== 'waitingStart' || !currentQuestion) {
@@ -1173,7 +1204,7 @@ export default function OralInterviewPage({ sessionId, onBack, onInterviewComple
         };
       } catch (fallbackException) {
         console.error(fallbackException);
-        setError('提交回答失败，请重试。');
+        setError(getErrorMessage(fallbackException, '提交回答失败，请重试。'));
         setStage('ready');
         return;
       }
